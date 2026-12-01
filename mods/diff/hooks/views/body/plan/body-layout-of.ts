@@ -1,4 +1,3 @@
-import Limits from '../../../limits'
 import type PaneState from '../../../pane-state'
 import type { BodyLayout, DockPlan } from '../types'
 import Segments from './segments'
@@ -22,13 +21,14 @@ export function bodyLayoutOf(
   const segments = Segments.segmentsOf(model, plan)
   const window = Segments.listWindowOf(model, plan)
   const hasNoise = !plan.turn && plan.partition.noiseCount > 0
+  const hasDenied = plan.deniedCount > 0
   const isListed = plan.message.length === 0
-  const hasList = isListed && (plan.rows.length > 0 || hasNoise)
+  const hasList = isListed && (plan.rows.length > 0 || hasNoise || hasDenied)
 
   const listRows = hasList
     ? window.shown.length +
       Number(window.above > 0) +
-      Number(window.below > 0 || plan.totals.notShown > 0) +
+      Number(window.below > 0 || hasDenied || plan.totals.notShown > 0) +
       Number(plan.isUntrackedNoted) +
       Number(hasNoise) +
       2
@@ -39,10 +39,7 @@ export function bodyLayoutOf(
 
   const tops = new Map<string, number>()
 
-  const visibleRows = Math.max(
-    0,
-    model.place.rows - Limits.PANE_TOP_PAD_ROWS - headRows - listRows,
-  )
+  const visibleRows = Math.max(0, model.place.rows - headRows - listRows)
 
   let extent = 0
 
@@ -54,7 +51,7 @@ export function bodyLayoutOf(
     extent += Segments.segmentRowsOf(segment)
   }
 
-  const listTop = Limits.PANE_TOP_PAD_ROWS + headRows + 1
+  const listTop = headRows + 1
 
   return {
     segments,

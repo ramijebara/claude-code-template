@@ -1,6 +1,7 @@
 import type { ProcessRunResult } from 'claude-code'
 import { describe, expect, test, tier } from 'claude-code/testing'
 
+import CountOf from '../../hooks/count-of'
 import Git from '../../hooks/git'
 import Limits from '../../hooks/limits'
 import Fixtures from '../fixtures'
@@ -15,8 +16,7 @@ describe('fetch-diff', () => {
   type Listing = readonly (readonly [string, Git.EntryKind])[]
   type ScriptedDeps = Git.GitDeps & Pick<Fixtures.ScriptedGit, 'argvs'>
 
-  const listingOf = (entries: Listing): ReadonlyMap<string, Git.EntryKind> =>
-    new Map(entries)
+  const { listingOf } = Fixtures
 
   function depsOf(
     script: Script,
@@ -29,7 +29,7 @@ describe('fetch-diff', () => {
       run: scripted.run,
       repository: Fixtures.FETCH_REPOSITORY,
       mtimeOf: () => Promise.resolve(Fixtures.DURING_SESSION_MS),
-      entryKindsOf: () => Promise.resolve(listingOf(Fixtures.FILES_LISTING)),
+      entriesOf: () => Promise.resolve(listingOf(Fixtures.FILES_LISTING)),
       sessionStartMs: Fixtures.GIT_SESSION_START_MS,
       onBranchBase: () => undefined,
       ...overrides,
@@ -76,6 +76,22 @@ describe('fetch-diff', () => {
     '--submodule=short --numstat': Fixtures.ok('2\t1\tstaged.ts\0'),
     'ls-files': Fixtures.GIT_TIMED_OUT,
   })
+
+  const fetchedIn = (gitDir: Listing, applyDir: Listing = []) =>
+    Git.fetchDiff(
+      depsOf(trackedNoUntrackedOf(), {
+        entriesOf: dir =>
+          Promise.resolve(
+            listingOf(
+              new Map([
+                ['/repo/.git', gitDir],
+                ['/repo/.git/rebase-apply', applyDir],
+              ]).get(dir) ?? Fixtures.FILES_LISTING,
+            ),
+          ),
+      }),
+      'session',
+    )
 
   test('session mode: rows tagged by mtime, untracked merged', async () => {
     const outcome = await Git.fetchDiff(
@@ -128,7 +144,7 @@ describe('fetch-diff', () => {
       true,
     )
 
-    expect(diffs).toHaveLength(2)
+    expect(diffs).toHaveLength(1)
 
     expect(diffs.every(argv => argv.includes('core.quotePath=false'))).toBe(
       true,
@@ -136,7 +152,7 @@ describe('fetch-diff', () => {
 
     expect(diffs.every(argv => argv.includes('--no-ext-diff'))).toBe(true)
     expect(diffs.every(argv => argv.includes('--no-textconv'))).toBe(true)
-    expect(diffs[1]).toContain('-z')
+    expect(diffs[0]).toContain('-z')
     expect(deps.argvs.find(argv => argv.includes('ls-files'))).toContain('-z')
 
     expect(
@@ -166,24 +182,114 @@ describe('fetch-diff', () => {
     ).toEqual(['fresh.txt'])
   })
 
-  test('past 500 files: totals only, no numstat, no untracked', async () => {
+  test('past 500 files: totals only, one diff, no untracked', async () => {
+    const rows = Array.from({ length: 501 }, (_, at) => `1\t0\tf${at}.ts\0`)
+    const deps = depsOf({ 'HEAD --numstat': Fixtures.ok(rows.join('')) })
+
+    const outcome = await Git.fetchDiff(deps, 'session')
+
+    expect(outcome.kind === 'data' && outcome.data.stats).toEqual({
+      filesCount: 501,
+      linesAdded: 501,
+      linesRemoved: 0,
+    })
+
+    expect(outcome.kind === 'data' && outcome.data.files).toEqual([])
+    expect(CountOf.countOf(deps.argvs, argv => argv.includes('diff'))).toBe(1)
+    expect(deps.argvs.some(argv => argv.includes('ls-files'))).toBe(false)
+  })
+
+  test('both stats diffs end in --, so a file named HEAD cannot make git refuse the revision', async () => {
     const deps = depsOf({
-      'HEAD --shortstat': Fixtures.ok(' 501 files changed, 9 insertions(+)'),
+      'HEAD --numstat': Fixtures.ok('1\t0\ta.ts\x001\t0\tcut'),
+      'HEAD --shortstat': Fixtures.ok(' 70001 files changed, 9 insertions(+)'),
+    })
+
+    await Git.fetchDiff(deps, 'session')
+
+    expect(
+      deps.argvs
+        .filter(argv => argv.includes('diff'))
+        .map(argv => argv.slice(argv.indexOf('HEAD'))),
+    ).toEqual([
+      ['HEAD', '--numstat', '-z', '--'],
+      ['HEAD', '--shortstat', '--'],
+    ])
+  })
+
+  test('a numstat cut at the output cap: totals from shortstat', async () => {
+    const deps = depsOf({
+      'HEAD --numstat': Fixtures.ok('1\t0\ta.ts\x001\t0\tcut'),
+      'HEAD --shortstat': Fixtures.ok(' 70001 files changed, 9 insertions(+)'),
     })
 
     const outcome = await Git.fetchDiff(deps, 'session')
 
-    expect(outcome.kind === 'data' && outcome.data.stats.filesCount).toBe(501)
+    expect(outcome.kind === 'data' && outcome.data.stats.filesCount).toBe(70001)
     expect(outcome.kind === 'data' && outcome.data.files).toEqual([])
+  })
+
+  test('after a cut numstat, shortstat first while the totals stay past 500', async () => {
+    const cutBases = new Set<string>()
+
+    const script = {
+      'HEAD --numstat': Fixtures.ok('1\t0\ta.ts\x001\t0\tcut'),
+      'HEAD --shortstat': Fixtures.ok(' 70001 files changed, 9 insertions(+)'),
+    }
+
+    await Git.fetchDiff(depsOf(script, { cutBases }), 'session')
+
+    const again = depsOf(script, { cutBases })
+    const outcome = await Git.fetchDiff(again, 'session')
+
+    expect(outcome.kind === 'data' && outcome.data.stats.filesCount).toBe(70001)
+
+    expect(
+      again.argvs.filter(argv => argv.includes('diff')),
+      'one pass: the totals, no listing',
+    ).toEqual([expect.arrayContaining(['--shortstat'])])
+
+    const fits = depsOf(
+      {
+        'HEAD --shortstat': Fixtures.ok(' 2 files changed, 9 insertions(+)'),
+        'HEAD --numstat': Fixtures.ok('1\t0\ta.ts\x001\t0\tb.ts\0'),
+      },
+      { cutBases },
+    )
+
+    const listed = await Git.fetchDiff(fits, 'session')
+
+    expect(listed.kind === 'data' && listed.data.stats.filesCount).toBe(2)
+    expect(cutBases.size, 'a whole listing forgets the cut').toBe(0)
+  })
+
+  test('after a cut numstat, a failed shortstat runs no listing', async () => {
+    const deps = depsOf(
+      {
+        'HEAD --shortstat': Fixtures.GIT_TIMED_OUT,
+        'HEAD --numstat': Fixtures.ok('1\t0\ta.ts\x001\t0\tcut'),
+      },
+      { cutBases: new Set(['HEAD']) },
+    )
+
+    await Git.fetchDiff(deps, 'session')
+
     expect(deps.argvs.some(argv => argv.includes('--numstat'))).toBe(false)
-    expect(deps.argvs.some(argv => argv.includes('ls-files'))).toBe(false)
+  })
+
+  test('a failed numstat runs no shortstat', async () => {
+    const deps = depsOf({ 'HEAD --numstat': Fixtures.GIT_TIMED_OUT })
+
+    await Git.fetchDiff(deps, 'session')
+
+    expect(deps.argvs.some(argv => argv.includes('--shortstat'))).toBe(false)
   })
 
   test('a transient state file: unavailable, and no diff runs', async () => {
     const deps = depsOf(
       {},
       {
-        entryKindsOf: dir =>
+        entriesOf: dir =>
           Promise.resolve(
             listingOf(
               dir === '/repo/.git' ? Fixtures.MERGING : Fixtures.FILES_LISTING,
@@ -223,6 +329,35 @@ describe('fetch-diff', () => {
 
     expect(data?.stats.linesAdded).toBe(4)
     expect(data?.stalePaths).toEqual(['staged.ts'])
+  })
+
+  test('unborn HEAD: a lone git add -N file is a row', async () => {
+    const SEEN_IN_INDEX =
+      '--ita-visible-in-index --ignore-submodules=dirty --submodule=short'
+
+    const outcome = await Git.fetchDiff(
+      depsOf({
+        ...unbornScriptOf(),
+        [`${SEEN_IN_INDEX} --cached --numstat`]:
+          Fixtures.ok('0\t0\tmarked.ts\0'),
+        [`${SEEN_IN_INDEX} --numstat`]: Fixtures.ok('2\t0\tmarked.ts\0'),
+      }),
+      'session',
+    )
+
+    const data = outcome.kind === 'data' ? outcome.data : null
+
+    expect(data?.files.map(file => [file.path, file.added])).toEqual([
+      ['marked.ts', 2],
+    ])
+
+    expect(data?.stats).toEqual({
+      filesCount: 1,
+      linesAdded: 2,
+      linesRemoved: 0,
+    })
+
+    expect(data?.stalePaths).toEqual(['marked.ts'])
   })
 
   test('unborn HEAD: a staged or unstaged listing git withheld', async () => {
@@ -333,7 +468,7 @@ describe('fetch-diff', () => {
           'ls-files': Fixtures.ok('scratch.txt\0'),
         },
         {
-          entryKindsOf: () => Promise.resolve(null),
+          entriesOf: () => Promise.resolve(null),
           mtimeOf: path => {
             probed.push(path)
 
@@ -356,7 +491,7 @@ describe('fetch-diff', () => {
           'ls-files': Fixtures.ok(),
         },
         {
-          entryKindsOf: dir => {
+          entriesOf: dir => {
             const isGitDir = dir === '/repo/.git'
 
             return Promise.resolve(
@@ -374,6 +509,48 @@ describe('fetch-diff', () => {
     expect(outcome.kind === 'data' && outcome.data.files).toHaveLength(1)
   })
 
+  test('a rebase stopped on a conflict: unavailable', async () => {
+    expect(await fetchedIn(Fixtures.REBASE_MERGING)).toEqual({
+      kind: 'unavailable',
+    })
+  })
+
+  test('a rebase applying patches, stopped: unavailable', async () => {
+    expect(
+      await fetchedIn(Fixtures.REBASE_APPLYING, Fixtures.APPLY_REBASING),
+    ).toEqual({ kind: 'unavailable' })
+  })
+
+  test('a REBASE_HEAD a finished rebase left is no rebase', async () => {
+    expect(await fetchedIn(Fixtures.REBASE_HEAD_LEFT)).toMatchObject({
+      kind: 'data',
+    })
+  })
+
+  test('git am beside a REBASE_HEAD left behind is no rebase', async () => {
+    expect(
+      await fetchedIn(Fixtures.REBASE_APPLYING, Fixtures.APPLY_MAILING),
+    ).toMatchObject({ kind: 'data' })
+  })
+
+  test('a rebase folder that is a symbolic link is no rebase', async () => {
+    expect(await fetchedIn(Fixtures.REBASE_LINKED)).toMatchObject({
+      kind: 'data',
+    })
+  })
+
+  test('git am stopped on a conflict reads as it did', async () => {
+    expect(
+      await fetchedIn(Fixtures.MAILING, Fixtures.APPLY_MAILING),
+    ).toMatchObject({ kind: 'data' })
+  })
+
+  test('a rebase waiting at a break reads as it did', async () => {
+    expect(await fetchedIn(Fixtures.REBASE_PAUSED)).toMatchObject({
+      kind: 'data',
+    })
+  })
+
   test('a path under a symlinked directory: unlisted, undated', async () => {
     const listed: string[] = []
     const probed: string[] = []
@@ -386,7 +563,7 @@ describe('fetch-diff', () => {
           'ls-files': Fixtures.ok(),
         },
         {
-          entryKindsOf: dir => {
+          entriesOf: dir => {
             listed.push(dir)
 
             return Promise.resolve(listingOf(Fixtures.FILES_LISTING))
@@ -452,7 +629,7 @@ describe('fetch-diff', () => {
           'ls-files': Fixtures.ok('nested/\0'),
         },
         {
-          entryKindsOf: () => Promise.resolve(listingOf([['nested', 'dir']])),
+          entriesOf: () => Promise.resolve(listingOf([['nested', 'dir']])),
           mtimeOf: path => {
             probed.push(path)
 
@@ -487,7 +664,7 @@ describe('fetch-diff', () => {
           'ls-files': Fixtures.ok(paths.map(path => `${path}\0`).join('')),
         },
         {
-          entryKindsOf: dir => {
+          entriesOf: dir => {
             listed.push(dir)
 
             const isLeaf = dir.endsWith('/nested')
@@ -532,8 +709,11 @@ describe('fetch-diff', () => {
     const data = outcome.kind === 'data' ? outcome.data : null
     const [row] = data?.files ?? []
 
-    const body =
-      data && row ? await Git.fetchFileHunks(deps.run, data, row) : null
+    const isListed = data !== null && row !== undefined
+
+    const body = isListed
+      ? (await Git.fetchHunks(deps.run, data, [row])).get(row.path)
+      : null
 
     expect(data?.files.map(f => [f.path, f.renamedFrom])).toEqual([
       ['new.ts', 'old.ts'],

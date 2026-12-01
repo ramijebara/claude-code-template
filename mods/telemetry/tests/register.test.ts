@@ -61,6 +61,108 @@ describe('register', () => {
   )
 
   test(
+    'an engine without the version read leaves those three columns empty',
+    { plugins: [Fixtures.recording] },
+    async ($, on) => {
+      mock.env(on, Fixtures.SENDING_ENV)
+
+      const session = Fixtures.firstPartySession(on, {
+        engineVersion: 'unanswered',
+      })
+
+      await $.session.start(Fixtures.STARTED)
+      await $.command.run(Fixtures.record(Fixtures.surveyAnswer()))
+      await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+      const { version, version_base, build_time, ...rest } =
+        Fixtures.EXPECTED_ROW.env
+
+      expect([version, version_base, build_time]).toEqual([
+        Fixtures.ENGINE_VERSION.version,
+        Fixtures.ENGINE_VERSION.base,
+        Fixtures.ENGINE_VERSION.builtAt,
+      ])
+
+      expect(Fixtures.rowsOf(session)).toEqual([
+        { ...Fixtures.EXPECTED_ROW, env: rest },
+      ])
+
+      expect(session.lines).toEqual([
+        expect.stringContaining(
+          "telemetry: the engine's version is not readable here, so the " +
+            'version columns stay empty (',
+        ),
+        'telemetry: sent 1 row(s)',
+      ])
+
+      expect(session.lines[0]).toContain('session.version')
+    },
+  )
+
+  test(
+    'an engine that answers Windows_NT names the row win32, with no kernel or PATH lists',
+    { plugins: [Fixtures.recording] },
+    async ($, on) => {
+      mock.env(on, Fixtures.SENDING_ENV)
+
+      const session = Fixtures.firstPartySession(on, {
+        machine: { ...Fixtures.MAC_MACHINE, sysname: 'Windows_NT', machine: 'x86_64' },
+      })
+
+      await $.command.run(Fixtures.record(Fixtures.surveyAnswer()))
+      await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+      expect(Fixtures.rowsOf(session)[0]).toMatchObject({
+        env: { platform: 'win32', platform_raw: 'win32', arch: 'x64', package_managers: '', runtimes: '' },
+      })
+    },
+  )
+
+  test(
+    'an engine that answers in another shape leaves the system unnamed and the PATH lists empty',
+    { plugins: [Fixtures.recording] },
+    async ($, on) => {
+      mock.env(on, Fixtures.SENDING_ENV)
+
+      const session = Fixtures.firstPartySession(on, {
+        machine: { sysname: 'Linux' } as never,
+      })
+
+      await $.command.run(Fixtures.record(Fixtures.surveyAnswer()))
+      await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+      expect(Fixtures.rowsOf(session)[0]).toMatchObject({
+        env: { platform: 'linux', platform_raw: 'unknown', arch: 'unknown', package_managers: '', runtimes: '' },
+      })
+    },
+  )
+
+  test(
+    'an engine without the machine read leaves the system unnamed and the PATH lists empty',
+    { plugins: [Fixtures.recording] },
+    async ($, on) => {
+      mock.env(on, Fixtures.SENDING_ENV)
+
+      const session = Fixtures.firstPartySession(on, { machine: 'unanswered' })
+
+      await $.session.start(Fixtures.STARTED)
+      await $.command.run(Fixtures.record(Fixtures.surveyAnswer()))
+      await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+      expect(Fixtures.rowsOf(session)[0]).toMatchObject({
+        env: {
+          platform: 'linux',
+          platform_raw: 'unknown',
+          arch: 'unknown',
+          package_managers: '',
+          runtimes: '',
+          deployment_environment: 'unknown-linux',
+        },
+      })
+    },
+  )
+
+  test(
     'a full queue goes out at once, before the window',
     { plugins: [Fixtures.recording] },
     async ($, on) => {
@@ -344,6 +446,33 @@ describe('register', () => {
     },
   )
 
+  for (const [identity, isClaudeAiAuth] of [
+    [{ kind: 'claude.ai', isVerified: false }, true],
+    [{ kind: 'oauth-token', isVerified: false }, true],
+    [{ kind: 'console', isVerified: false }, true],
+    [{ kind: 'api-key', isVerified: false }, false],
+    [{ kind: 'none', isVerified: false }, false],
+    [{ deny: 'not readable' }, false],
+    ['unanswered', false],
+  ] as const) {
+    test(
+      `a bearer beside a stored login, identity ${JSON.stringify(identity)}: is_claude_ai_auth ${isClaudeAiAuth}`,
+      { plugins: [Fixtures.recording] },
+      async ($, on) => {
+        mock.env(on, Fixtures.SENDING_ENV)
+
+        const session = Fixtures.firstPartySession(on, { identity })
+
+        await $.command.run(Fixtures.record(Fixtures.surveyAnswer()))
+        await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+        expect(Fixtures.rowsOf(session)).toMatchObject([
+          { env: { is_claude_ai_auth: isClaudeAiAuth } },
+        ])
+      },
+    )
+  }
+
   test(
     'a server error is tried once more; a second one drops the batch',
     { plugins: [Fixtures.recording] },
@@ -449,11 +578,44 @@ describe('register', () => {
 
       expect(
         await refusalFor({ event: 'x', props: { 'a path': 1 } }),
-      ).toEndWith('$.telemetry.log: props: every key is a snake_case token')
+      ).toEndWith(
+        '$.telemetry.log: props: every key is snake_case or camelCase words',
+      )
 
       await session.clock.advance(Hooks.BATCH_WINDOW_MS)
 
       expect(session.posts).toEqual([])
+    },
+  )
+
+  test(
+    'a refused entry is denied by the hook, naming the caller and the reason',
+    { plugins: [Fixtures.recording, Fixtures.marking] },
+    async ($, on) => {
+      mock.env(on, Fixtures.SENDING_ENV)
+
+      const session = Fixtures.firstPartySession(on)
+
+      const logged = (
+        await $.command.run(Fixtures.typed('record', { event: 'Survey' }))
+      ).text
+
+      const marked = (
+        await $.command.run(
+          Fixtures.typed('mark', { feature: 'learn_page', kind: 'meh' }),
+        )
+      ).text
+
+      await session.clock.advance(Hooks.BATCH_WINDOW_MS)
+
+      expect({ logged, marked, posts: session.posts }).toEqual({
+        logged:
+          'HooksError: recording: $.telemetry.log: takes an event name, a ' +
+          'snake_case token',
+        marked:
+          "HooksError: marking: $.telemetry.mark: kind: 'ok', 'sad' or 'bad'",
+        posts: [],
+      })
     },
   )
 
@@ -511,13 +673,14 @@ describe('register', () => {
         posts: session.posts.length,
         configReads: session.reads.filter(path => path === Fixtures.CONFIG_PATH)
           .length,
-        runs: session.runs.map(run => run.argv.slice(0, 2)),
-      }).toEqual({ posts: 2, configReads: 1, runs: [['sh', '-c']] })
+        machineReads: session.counts.machineReads,
+        runs: session.runs,
+      }).toEqual({ posts: 2, configReads: 1, machineReads: 1, runs: [] })
     },
   )
 
   test(
-    'on Windows the platform is read off the environment and no program runs',
+    'on Windows the platform is read off the environment, not the engine',
     { plugins: [Fixtures.recording] },
     async ($, on) => {
       mock.env(on, Fixtures.WINDOWS_ENV)
@@ -538,7 +701,7 @@ describe('register', () => {
         },
       })
 
-      expect(session.runs).toEqual([])
+      expect(session.counts.machineReads).toBe(0)
     },
   )
 
@@ -549,7 +712,7 @@ describe('register', () => {
       mock.env(on, { ...Fixtures.SENDING_ENV, WSL_DISTRO_NAME: 'Ubuntu' })
 
       const session = Fixtures.firstPartySession(on, {
-        probeOutput: Fixtures.LINUX_PROBED,
+        machine: Fixtures.LINUX_MACHINE,
         files: Fixtures.LINUX_FILES,
         existing: ['/.dockerenv'],
       })
@@ -689,6 +852,21 @@ describe('register', () => {
     expect(() => Hooks.served({}, Fixtures.nextOf(undefined))).toThrow(
       '$.telemetry: the call names no origin',
     )
+  })
+
+  test('the gate serves an official plugin in any tier, by its id', () => {
+    const pluginId = 'caller@official'
+    const isOfficial = true
+
+    for (const tier of ['user', 'prepend', 'append'] as const) {
+      expect(
+        [
+          Fixtures.nextOf(tier, { pluginId, isOfficial }),
+          Fixtures.nextOf(tier, { pluginId }),
+          Fixtures.nextOf(tier, { isOfficial }),
+        ].map(next => Hooks.served({}, next)),
+      ).toEqual(['served', Hooks.REFUSED, Hooks.REFUSED])
+    }
   })
 
   test('a gate that threw refuses; a refusal from beneath passes up', () => {
