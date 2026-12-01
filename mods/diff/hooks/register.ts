@@ -7,24 +7,26 @@ import type {
   Timer,
 } from 'claude-code'
 
+import Access from './access'
 import Ask from './ask'
 import Backend from './backend'
-import { COMMAND_SPEC } from './command-spec'
+import { COMMAND_SPEC, DOCKED_COMMAND_SPEC } from './command-spec'
 import { drawnFilesOf } from './drawn-files-of'
-import { entryKindsOf } from './entry-kinds-of'
+import { entriesOf } from './entries-of'
 import type Git from './git'
 import type { Host } from './host'
 import { isCheckpointing } from './is-checkpointing'
 import { isOnPaneSurface } from './is-on-pane-surface'
 import { isRecord } from './is-record'
 import Limits from './limits'
-import { mapLimited } from './map-limited'
 import { messageOf } from './message-of'
 import { mtimeOf } from './mtime-of'
 import Names from './names'
+import OpenOutcome from './open-outcome'
 import PaneState from './pane-state'
 import PaneToggle from './pane-toggle'
 import Record from './record'
+import { refreshRestOf } from './refresh-rest-of'
 import Tools from './tools'
 import Turns from './turns'
 import Views from './views'
@@ -33,12 +35,10 @@ import Views from './views'
  * Registers the diff pane: `/diff` once the built-in stands down, the
  * pane's drawing and refresh, its opening on Claude's first edit, the ask.
  *
- * Git runs when the built-in's would: `session.start` binds the host and
- * registers `/diff`, and off its dispatch reads the transcript, so a resumed
- * session whose turns already edited opens as its first edit would; `/diff`
- * or the main loop's first checkpointed edit with room pins the backend,
- * until `/clear`, which reads afresh under a pane it leaves open; a docked
- * pane fetches, then opens.
+ * Git runs when the built-in's would: none at the start; `/diff` or the main
+ * loop's first checkpointed edit with room pins the backend, until `/clear`,
+ * which reads afresh under a pane it leaves open. Reads an edit or command
+ * causes then wait after a slow one (refreshRestOf).
  *
  * @param on the engine's registrar
  */
@@ -48,31 +48,52 @@ export function register(on: On) {
   let probing: Promise<boolean> | null = null
   let sessionStartMs = 0
   let isPaneOpen = false
+  let awaited: (typeof Record.SHOWN_TRIGGERS)[number] | null = null
   let dialogRows: number | null = null
   let hasAutoOpened = false
+  let isAutoOpenPending = false
+  let isOpenAskKept = false
+  let personCloses = 0
+  let isToggling = false
   let hasRestoredEdits = false
   let columns: number | null = null
   let shownSessionId: string | null = null
-  let armed: Ask.ArmedAsk | null = null
+  let armed: (Ask.ArmedAsk & Access.NamedFile) | null = null
+  let arming: Promise<void> | null = null
   let carrying: Ask.ArmedAsk | null = null
+  let turns: readonly Turns.TurnDiff[] = []
+  let rowsTop: string | null = null
+  let picks = 0
+  let wanted: PaneState.Source | null = null
+  let pressed: { path: string } | null = null
+  let rulesKey: string | null = null
+  let rechecksDue = 0
+  let isRetryDue = false
+  let hasUntold = false
   let isRefreshing = false
   let isRefreshQueued = false
+  let isQueuedAsked = false
+  let timedOutRefreshes = 0
+  let restDueMs: number | null = null
+  let reading: Promise<void> = Promise.resolve()
   let generation = 0
   let landed = 0
   let bodyStamp: string | null = null
   let bodyBase: string | null = null
 
-  const bodyLoads = new Map<string, Promise<Git.FileHunks | null>>()
+  const bodyLoads = new Set<string>()
 
   const polled = { toplevel: '', headKey: '' }
   const pin = { cwd: '', isEmpty: false, epoch: 0 }
+  const detectedRoots = new Map<string, string | null>()
 
   let model: PaneState.PaneModel = PaneState.INITIAL_MODEL
 
-  const timers = new Map<'refresh' | 'redraw' | 'poll', Timer>()
+  const timers = new Map<'refresh' | 'redraw' | 'poll' | 'rest', Timer>()
   const loggedBaseKinds = new Set<'ok' | 'sad'>()
 
   const currentOf = (engine: Host): Host => host ?? engine
+  const isPaneSeen = (): boolean => isPaneOpen && awaited === null
 
   const backendHostOf = (engine: Host): Backend.BackendHost => ({
     run: (argv, init) =>
@@ -81,8 +102,13 @@ export function register(on: On) {
         pin.cwd === '' ? init : { cwd: pin.cwd, ...init },
       ),
     readFile: path => currentOf(engine).readFile(path),
+    detect: () =>
+      currentOf(engine)
+        .detect({ path: pin.cwd || '.' })
+        .catch(() => null),
+    diff: input => currentOf(engine).diff(input),
     mtimeOf: path => mtimeOf(currentOf(engine))(path),
-    entryKindsOf: dir => entryKindsOf(currentOf(engine))(dir),
+    entriesOf: dir => entriesOf(currentOf(engine))(dir),
     nowMs: () => currentOf(engine).now(),
     sessionStartMsOf: () => sessionStartMs,
     onBranchBase: base => {
@@ -108,8 +134,8 @@ export function register(on: On) {
     },
   })
 
-  function pinBackend(engine: Host): Promise<boolean> {
-    if (backend || pin.isEmpty) {
+  function pinBackend(engine: Host, isAsked = false): Promise<boolean> {
+    if (backend || (pin.isEmpty && !isAsked)) {
       return Promise.resolve(true)
     }
 
@@ -137,6 +163,7 @@ export function register(on: On) {
           }),
       },
       Backend.INSTALLED_BACKEND_PROBES,
+      pin.isEmpty,
     )
 
     if (epoch !== pin.epoch) {
@@ -150,13 +177,17 @@ export function register(on: On) {
       return asked.isAnswered || backend !== null
     }
 
+    startPoll(engine, probed)
+
     const stored = PaneState.baseModeOf(
       await engine
         .storeGet(Names.baseStoreKeyOf(probed.repository.toplevel))
         .catch(() => undefined),
     )
 
-    const mode = stored && probed.baseModes.includes(stored) ? stored : null
+    const mode = [stored, model.requestedMode, ...probed.baseModes].find(
+      one => one && probed.baseModes.includes(one),
+    )
 
     model = {
       ...model,
@@ -172,17 +203,23 @@ export function register(on: On) {
     backend = null
     pin.isEmpty = false
     pin.epoch += 1
+    detectedRoots.clear()
     polled.toplevel = ''
     polled.headKey = ''
-    timers.get('poll')?.cancel()
-    timers.delete('poll')
+    stopPoll()
+    timers.get('rest')?.cancel()
+    timers.delete('rest')
+    timedOutRefreshes = 0
+    isRefreshQueued = false
+    isQueuedAsked = false
+    timers.get('refresh')?.cancel()
+    timers.delete('refresh')
   }
 
   function dialogPane(): PaneOpenArgs {
     return {
       id: Names.PANE_ID,
       title: Names.PANE_TITLE,
-      holdToasts: true,
       closeOnEscape: true,
       rows: Views.dialogRowsOf(model),
     }
@@ -216,7 +253,223 @@ export function register(on: On) {
     )
   }
 
-  async function loadBodies(engine: Host): Promise<boolean> {
+  async function rootsOf(engine: Host): Promise<readonly string[] | null> {
+    const cwd = await Access.withinTime(engine, engine.cwd(), null)
+
+    if (cwd === null) {
+      return null
+    }
+
+    const toplevel = rowsTop ?? cwd
+
+    if (cwd !== toplevel && !detectedRoots.has(cwd)) {
+      const copy = await Access.withinTime(
+        engine,
+        engine.detect({ path: cwd }).catch(() => 'refused' as const),
+        undefined,
+      )
+
+      if (copy === undefined) {
+        return null
+      }
+
+      if (copy === 'refused') {
+        return Access.possibleRootsOf(cwd, toplevel)
+      }
+
+      detectedRoots.set(cwd, copy?.root ?? null)
+    }
+
+    const detected = cwd === toplevel ? cwd : (detectedRoots.get(cwd) ?? null)
+
+    return [...new Set([toplevel, Access.liveRootOf(cwd, detected, toplevel)])]
+  }
+
+  const rowNamed = (file: Git.FileStat): Access.NamedFile => ({
+    path: file.path,
+    renamedFrom: file.renamedFrom,
+    isTurnFile: false,
+  })
+
+  const turnFileNamed = (path: string): Access.NamedFile => ({
+    path,
+    renamedFrom: null,
+    isTurnFile: true,
+  })
+
+  const hiddenAmong = async (
+    engine: Host,
+    names: readonly Access.NamedFile[],
+  ) =>
+    Access.hiddenOf(
+      engine,
+      names,
+      names.length === 0 ? null : await rootsOf(engine).catch(() => null),
+    )
+
+  /**
+   * Asks about the rows, the source's turn and the armed file, and answers
+   * how to lay them into a model: only a file that was answered for draws,
+   * so a turn other than the source's holds no files until it is picked.
+   *
+   * @param engine the bound host
+   * @param rows every row of the fetch
+   * @param all the transcript's turns
+   * @param source the source to be drawn
+   */
+  async function screened(
+    engine: Host,
+    rows: readonly Git.FileStat[],
+    all: readonly Turns.TurnDiff[],
+    source: PaneState.Source,
+  ): Promise<(onto: PaneState.PaneModel) => PaneState.PaneModel> {
+    const picked = all.find(
+      turn => source.kind === 'turn' && turn.index === source.index,
+    )
+
+    const asked = armed
+    const rowNames = rows.map(rowNamed)
+    const turnNames = (picked?.files ?? []).map(one => turnFileNamed(one.path))
+    const names = [...rowNames, ...turnNames, ...(asked ? [asked] : [])]
+
+    const hidden = await hiddenAmong(engine, names)
+
+    const whyOf = (named: readonly Access.NamedFile[]) =>
+      new Map(
+        named
+          .filter(one => hidden.has(one))
+          .map(one => [one.path, hidden.get(one)]),
+      )
+
+    const hiddenRows = whyOf(rowNames)
+    const hiddenInTurn = whyOf(turnNames)
+    const left = rows.filter(file => hiddenRows.has(file.path))
+    const denied = left.filter(file => hiddenRows.get(file.path) === 'denied')
+
+    const deniedCount = [...hiddenInTurn.values()].filter(
+      why => why === 'denied',
+    ).length
+
+    isRetryDue = [...hidden.values()].includes('unknown')
+    hasUntold = [...hidden.values()].includes('untold')
+
+    for (const path of hiddenRows.keys()) {
+      bodyLoads.delete(path)
+    }
+
+    if (asked && armed === asked && hidden.has(asked)) {
+      void recheckArmed(engine)
+    }
+
+    return onto => ({
+      ...onto,
+      data: onto.data && {
+        ...onto.data,
+        files: rows.filter(file => !hiddenRows.has(file.path)),
+      },
+      isLoading: false,
+      denied: onto.data ? denied : [],
+      unchecked: onto.data ? left.filter(file => !denied.includes(file)) : [],
+      bodies: new Map(
+        [...onto.bodies].filter(([path]) => !hiddenRows.has(path)),
+      ),
+      turns: all.map(turn =>
+        turn === picked
+          ? {
+              ...turn,
+              files: turn.files.filter(file => !hiddenInTurn.has(file.path)),
+              deniedCount,
+              uncheckedCount: hiddenInTurn.size - deniedCount,
+            }
+          : { ...turn, files: [] },
+      ),
+    })
+  }
+
+  const keptRows = () => [
+    ...(model.data?.files ?? []),
+    ...model.denied,
+    ...model.unchecked,
+  ]
+
+  /**
+   * Takes what the pane holds off show until it is answered for again.
+   */
+  function veil() {
+    const { data, unchecked } = model
+
+    isRetryDue = true
+
+    model = {
+      ...model,
+      isLoading: true,
+      data: data && { ...data, files: [] },
+      unchecked: [...unchecked, ...(data?.files ?? [])],
+      turns: model.turns.map(turn => ({
+        ...turn,
+        files: [],
+        uncheckedCount: (turn.uncheckedCount ?? 0) + turn.files.length,
+      })),
+    }
+  }
+
+  /**
+   * Veils the pane and waits a bounded time for its answers, never for a
+   * refresh under way, which lays its own rows.
+   *
+   * @param engine the bound host
+   */
+  async function askAgain(engine: Host): Promise<void> {
+    veil()
+
+    if (model.data !== null && !isRefreshing) {
+      await Access.withinTime(engine, showSource(engine), undefined)
+    }
+  }
+
+  /**
+   * Draws a source once its files, and the rows already held, are answered
+   * for again. A refresh under way is waited out: it lays its own rows.
+   *
+   * @param engine the bound host
+   * @param source the source to draw; the last one picked when not given
+   */
+  async function showSource(
+    engine: Host,
+    source = wanted ?? model.source,
+  ): Promise<void> {
+    const pick = (picks += 1)
+
+    wanted = source
+
+    for (;;) {
+      while (isRefreshing) {
+        await reading
+      }
+
+      const { data } = model
+      const all = turns
+      const laid = await screened(engine, keptRows(), all, source)
+
+      if (pick !== picks) {
+        return
+      }
+
+      if (!isRefreshing && model.data === data && turns === all) {
+        wanted = null
+        model = { ...laid(model), source }
+        void loadBodies(engine, true).catch(() => undefined)
+        redraw(engine)
+
+        return
+      }
+    }
+  }
+
+  async function loadBodies(
+    engine: Host,
+    isScreened = false,
+  ): Promise<boolean> {
     const { data } = model
     const pinned = backend
 
@@ -243,7 +496,7 @@ export function register(on: On) {
       redraw(engine)
     }
 
-    return fetchBodies(engine, pinned, data)
+    return fetchBodies(engine, pinned, data, isScreened)
   }
 
   const bodyStampOf = (data: Git.DiffData) => `${generation}|${data.baseRef}`
@@ -252,53 +505,114 @@ export function register(on: On) {
     engine: Host,
     pinned: Backend.Backend,
     data: Git.DiffData,
+    isScreened: boolean,
   ): Promise<boolean> {
     const stamp = bodyStampOf(data)
 
-    function loadOf(file: Git.FileStat): Promise<Git.FileHunks | null> {
-      const load = pinned.fetchFileHunks(data, file)
-      bodyLoads.set(file.path, load)
+    const files = drawnFilesOf(model).filter(file => !bodyLoads.has(file.path))
 
-      return load.then(body => {
-        if (bodyStamp === stamp) {
-          model = {
-            ...model,
-            bodies: new Map(model.bodies).set(file.path, body),
-          }
-
-          redraw(engine)
-        }
-
-        return body
-      })
+    for (const file of files) {
+      bodyLoads.add(file.path)
     }
 
-    return (
-      await mapLimited(
-        drawnFilesOf(model).filter(file => !bodyLoads.has(file.path)),
-        Limits.BODY_FETCH_CONCURRENCY,
-        loadOf,
-      )
-    ).includes(null)
+    const names = isScreened ? [] : files.map(rowNamed)
+
+    if (names.length > 0 && (await hiddenAmong(engine, names)).size > 0) {
+      for (const file of files) {
+        bodyLoads.delete(file.path)
+      }
+
+      void showSource(engine).catch(() => undefined)
+
+      return false
+    }
+
+    const read = await pinned.fetchHunks(data, files)
+    const isCurrent = bodyStamp === stamp && read.size > 0
+
+    if (isCurrent) {
+      model = { ...model, bodies: new Map([...model.bodies, ...read]) }
+      redraw(engine)
+    }
+
+    return [...read.values()].includes(null)
+  }
+
+  function keepBaseline() {
+    const pinned = backend
+
+    if (!pinned || polled.headKey !== '') {
+      return
+    }
+
+    void pinned
+      .headKeyOf()
+      .catch(() => '')
+      .then(key => {
+        const isFirst = backend === pinned && polled.headKey === ''
+
+        if (isFirst) {
+          polled.headKey = key
+        }
+      })
+  }
+
+  /**
+   * Asks again about what went unanswered, and about everything on the two
+   * polls after the rules change (they may take hold after they are saved)
+   * or after a prompt sent while no tool could answer.
+   *
+   * @param engine the bound host
+   */
+  async function recheck(engine: Host): Promise<void> {
+    const key = await engine.rulesKey().catch(() => '')
+
+    if (key !== rulesKey) {
+      rulesKey = key
+      rechecksDue = 2
+    }
+
+    const isDue = rechecksDue > 0 || isRetryDue
+
+    if (isDue && !isRefreshing && wanted === null) {
+      rechecksDue = Math.max(0, rechecksDue - 1)
+      await showSource(engine)
+    }
   }
 
   function startPoll(engine: Host, pinned: Backend.Backend) {
-    const readHeadKey = () => pinned.headKeyOf().catch(() => '')
-
     if (polled.toplevel === pinned.repository.toplevel) {
       return
     }
 
-    timers.get('poll')?.cancel()
+    stopPoll()
     polled.toplevel = pinned.repository.toplevel
     polled.headKey = ''
+    pollWhileSeen(engine)
+  }
+
+  function stopPoll() {
+    timers.get('poll')?.cancel()
+    timers.delete('poll')
+  }
+
+  function pollWhileSeen(engine: Host) {
+    const pinned = backend
+
+    if (!pinned || !isPaneSeen() || timers.has('poll')) {
+      return
+    }
+
+    const readHeadKey = () => pinned.headKeyOf().catch(() => '')
 
     timers.set(
       'poll',
       engine.every(Limits.HEAD_POLL_MS, () => {
-        if (!isPaneOpen) {
-          return
+        if (isRefreshQueued && !isRefreshing) {
+          void endOverdueRest(engine)
         }
+
+        void recheck(engine).catch(() => undefined)
 
         void readHeadKey().then(key => {
           const hasMoved = polled.headKey !== '' && key !== polled.headKey
@@ -313,32 +627,86 @@ export function register(on: On) {
     )
   }
 
-  async function refresh(engine: Host): Promise<void> {
-    if (isRefreshing) {
+  /**
+   * One read of the diff, covering every change seen before it starts. A call
+   * made during a read is kept as one later read. So is a call made during
+   * the wait after a slow read (refreshRestOf), unless `isAsked`.
+   *
+   * @param engine the bound host
+   * @param isAsked skips that wait: true when someone is waiting on this read,
+   *   such as an opening pane
+   */
+  async function refresh(engine: Host, isAsked = false): Promise<void> {
+    const isHeld = isRefreshing || (timers.has('rest') && !isAsked)
+
+    if (isHeld) {
       isRefreshQueued = true
+      isQueuedAsked ||= isAsked
+
+      if (!isRefreshing) {
+        void endOverdueRest(engine)
+      }
 
       return
     }
 
     isRefreshing = true
 
+    let settle = (): void => undefined
+
+    reading = new Promise(resolve => {
+      settle = resolve
+    })
+
+    isRefreshQueued = false
+    isQueuedAsked = false
+    timers.get('refresh')?.cancel()
+    timers.delete('refresh')
+
     const record = Record.recorderOf(engine)
     const pinned = backend
+    const { epoch } = pin
+    const startedMs = await engine.now().catch(() => null)
 
-    const fetched = (): Promise<Git.FetchOutcome> =>
-      pinned
-        ? pinned.fetchDiff(model.requestedMode)
-        : Promise.resolve({ kind: 'no-repository' })
+    let readKind: Git.FetchOutcome['kind'] | null = null
+    let fetchedMs: number | null = null
+
+    const fetched = async () => {
+      const outcome: Git.FetchOutcome = pinned
+        ? await pinned.fetchDiff(model.requestedMode)
+        : { kind: 'no-repository' }
+
+      return { outcome, endedMs: await engine.now().catch(() => null) }
+    }
 
     try {
-      model = { ...model, isLoading: model.data === null }
+      model = { ...model, isLoading: model.isLoading || model.data === null }
 
-      const [outcome, messages] = await Promise.all([
+      const [read, messages] = await Promise.all([
         fetched(),
         engine.messages().catch((): SessionMessage[] => []),
       ])
 
-      model = PaneState.afterFetch(model, { outcome, messages })
+      const { outcome } = read
+
+      fetchedMs = read.endedMs
+
+      if (outcome.kind === 'data') {
+        rowsTop = outcome.data.repository.toplevel
+      }
+
+      const all = Turns.turnDiffsOf(messages)
+
+      const laid = await screened(
+        engine,
+        outcome.kind === 'data' ? outcome.data.files : keptRows(),
+        all,
+        model.source,
+      )
+
+      turns = all
+      model = laid(PaneState.afterFetch(model, { outcome, messages }))
+      readKind = outcome.kind
 
       switch (outcome.kind) {
         case 'no-repository':
@@ -353,14 +721,10 @@ export function register(on: On) {
         case 'data':
           generation += 1
 
-          if (pinned) {
-            startPoll(engine, pinned)
-          }
-
           break
       }
 
-      const hasHunksFailed = await loadBodies(engine)
+      const hasHunksFailed = await loadBodies(engine, true)
 
       if (outcome.kind === 'data') {
         record.mark(
@@ -378,32 +742,193 @@ export function register(on: On) {
 
       throw error
     } finally {
-      isRefreshing = false
-      redraw(engine)
+      const endedMs = await engine.now().catch(() => null)
+      const gitEndedMs = fetchedMs ?? endedMs
 
-      if (isRefreshQueued) {
-        isRefreshQueued = false
-        scheduleRefresh(engine)
+      const tookMs =
+        startedMs === null || gitEndedMs === null ? 0 : gitEndedMs - startedMs
+
+      isRefreshing = false
+      settle()
+
+      if (epoch === pin.epoch) {
+        rest(engine, tookMs, readKind, endedMs ?? fetchedMs)
       }
+
+      redraw(engine)
+      runQueued(engine)
+    }
+  }
+
+  /**
+   * Starts the wait after a read (refreshRestOf). A failed git run does not say
+   * why, so a read that got nothing counts as timed out once it ran for
+   * GIT_TIMEOUT_MS.
+   *
+   * @param engine the bound host
+   * @param tookMs how long the file listing ran (Backend.fetchDiff, not the
+   *   hunk loads)
+   * @param kind what it read, or null when it threw
+   * @param endedMs when the refresh ended, or null if the clock failed
+   */
+  function rest(
+    engine: Host,
+    tookMs: number,
+    kind: Git.FetchOutcome['kind'] | null,
+    endedMs: number | null,
+  ) {
+    const isTimedOut = kind !== 'data' && tookMs >= Limits.GIT_TIMEOUT_MS
+
+    timedOutRefreshes = isTimedOut ? timedOutRefreshes + 1 : 0
+    timers.get('rest')?.cancel()
+    timers.delete('rest')
+
+    const restMs = refreshRestOf(tookMs, timedOutRefreshes)
+
+    if (restMs === 0) {
+      askKeptOpen(engine)
+
+      return
+    }
+
+    const timer = engine.after(restMs, () => {
+      if (timers.get('rest') === timer) {
+        endRest(engine)
+      }
+    })
+
+    timers.set('rest', timer)
+    restDueMs = endedMs === null ? null : endedMs + restMs
+  }
+
+  function endRest(engine: Host) {
+    timers.delete('rest')
+    runQueued(engine)
+    askKeptOpen(engine)
+  }
+
+  function askKeptOpen(engine: Host) {
+    if (isOpenAskKept) {
+      isOpenAskKept = false
+      void openOnFirstEdit(engine).catch(() => undefined)
+    }
+  }
+
+  /**
+   * Ends a wait whose time has passed but whose timer never fired because the
+   * host refused it, so a refused timer cannot hold reads for the whole
+   * session.
+   *
+   * @param engine the bound host
+   */
+  async function endOverdueRest(engine: Host) {
+    const timer = timers.get('rest')
+    const dueMs = restDueMs
+    const nowMs = await engine.now().catch(() => null)
+
+    const isOverdue =
+      timer !== undefined &&
+      timers.get('rest') === timer &&
+      dueMs !== null &&
+      nowMs !== null &&
+      nowMs >= dueMs
+
+    if (isOverdue) {
+      endRest(engine)
+    }
+  }
+
+  /**
+   * Starts the read kept while a read ran or a wait held it: at once if it
+   * skips the wait, otherwise after the debounce once the wait ends. A read
+   * that does not skip the wait is dropped if the pane has closed.
+   *
+   * @param engine the bound host
+   */
+  function runQueued(engine: Host) {
+    if (!isRefreshQueued || isRefreshing) {
+      return
+    }
+
+    const isAsked = isQueuedAsked
+    const isResting = timers.has('rest')
+
+    if (isResting && !isAsked && isPaneOpen) {
+      return
+    }
+
+    isRefreshQueued = false
+    isQueuedAsked = false
+
+    if (isAsked) {
+      void refresh(engine, true)
+    } else if (isPaneOpen) {
+      scheduleRefresh(engine)
     }
   }
 
   function scheduleRefresh(engine: Host): void {
     timers.get('refresh')?.cancel()
 
-    timers.set(
-      'refresh',
-      engine.after(Limits.REFRESH_DEBOUNCE_MS, () => {
-        timers.delete('refresh')
-        void refresh(engine)
-      }),
-    )
+    const timer = engine.after(Limits.REFRESH_DEBOUNCE_MS, () => {
+      if (timers.get('refresh') !== timer) {
+        return
+      }
+
+      timers.delete('refresh')
+      void refresh(engine)
+    })
+
+    timers.set('refresh', timer)
+  }
+
+  async function markShown(
+    engine: Host,
+    trigger: (typeof Record.SHOWN_TRIGGERS)[number],
+  ): Promise<void> {
+    const sessionId = await engine.sessionId().catch(() => null)
+
+    if (sessionId !== null && sessionId !== shownSessionId) {
+      shownSessionId = sessionId
+      Record.recorderOf(engine).shown(trigger, Record.widthBucketOf(columns))
+    }
+  }
+
+  async function showKept(
+    engine: Host,
+    trigger: (typeof Record.SHOWN_TRIGGERS)[number],
+  ): Promise<void> {
+    await markShown(engine, trigger)
+    await pinBackend(engine)
+    keepBaseline()
+    pollWhileSeen(engine)
+    void refresh(engine, true)
   }
 
   async function openPane(
     engine: Host,
     trigger: (typeof Record.SHOWN_TRIGGERS)[number],
-  ): Promise<boolean> {
+    closesBefore = personCloses,
+  ): Promise<OpenOutcome.OpenOutcome> {
+    const isUnasked = trigger === 'auto_open'
+    const epochBefore = pin.epoch
+
+    /**
+     * An open nobody asked for decides on a read it starts itself. A read
+     * already running (a refresh started now would only queue behind it) may
+     * predate the latest edit or a /resume, so it is waited out first.
+     */
+    while (isUnasked && isRefreshing) {
+      await reading
+    }
+
+    const isOvertaken =
+      isPaneOpen || pin.epoch !== epochBefore || personCloses !== closesBefore
+
+    if (isUnasked && isOvertaken) {
+      return 'withdrawn'
+    }
+
     const isDialog = model.isFullscreen === false
 
     model = {
@@ -413,49 +938,90 @@ export function register(on: On) {
       place: { ...model.place, top: 0, listStart: 0 },
     }
 
+    if (isDialog) {
+      await askAgain(engine)
+    } else {
+      veil()
+    }
+
     dialogRows = isDialog ? Views.dialogRowsOf(model) : null
 
     const landedBefore = landed
+    const generationBefore = generation
 
     if (!isDialog) {
-      await refresh(engine).catch(() => undefined)
+      await refresh(engine, true).catch(() => undefined)
     }
+
+    /**
+     * generation moves only when a read returns data (a failed read keeps the
+     * old list), so an unasked open shows a fresh list with a file in it.
+     */
+    const { data } = model
+
+    const isShowable =
+      generation !== generationBefore &&
+      pin.epoch === epochBefore &&
+      !isPaneOpen &&
+      personCloses === closesBefore &&
+      data !== null &&
+      PaneState.headerTotalsOf(
+        data,
+        PaneState.partitionOf(
+          data.files,
+          model.isNoiseShown ? 'shown' : 'hidden',
+          model,
+        ),
+      ).filesCount > 0
+
+    if (isUnasked && !isShowable) {
+      return 'withdrawn'
+    }
+
+    engine.invalidate()
 
     const opened = await engine.openPane(
       isDialog
         ? { ...dialogPane(), focus: true }
-        : { id: Names.PANE_ID, title: Names.PANE_TITLE, holdToasts: true },
+        : { id: Names.PANE_ID, title: Names.PANE_TITLE },
     )
 
-    const isWaiting = isRecord(opened) && opened.isPlaced === false
+    const outcome = OpenOutcome.openOutcomeOf(opened)
 
-    if (isWaiting) {
+    if (outcome === 'withdrawn') {
       await engine.closePane({ id: Names.PANE_ID }).catch(() => undefined)
 
-      return false
+      return outcome
     }
 
     isPaneOpen = true
+    keepBaseline()
 
-    const sessionId = await engine.sessionId().catch(() => null)
+    if (!isDialog && outcome !== 'awaited') {
+      void engine.registerCommand(DOCKED_COMMAND_SPEC).catch(() => undefined)
+    }
 
-    if (sessionId !== null && sessionId !== shownSessionId) {
-      shownSessionId = sessionId
-      Record.recorderOf(engine).shown(trigger, Record.widthBucketOf(columns))
+    if (outcome === 'awaited') {
+      awaited = trigger
+    } else {
+      pollWhileSeen(engine)
+      await markShown(engine, trigger)
     }
 
     const isStale = isDialog || landed !== landedBefore
 
     if (isStale) {
-      void refresh(engine)
+      void refresh(engine, true)
     }
 
-    return true
+    return outcome
   }
 
   async function closePane(engine: Host): Promise<void> {
     await engine.closePane({ id: Names.PANE_ID })
     isPaneOpen = false
+    awaited = null
+    stopPoll()
   }
 
   function markTabSwitch(engine: Host, tab: (typeof Record.TABS)[number]) {
@@ -472,6 +1038,21 @@ export function register(on: On) {
       return
     }
 
+    /**
+     * An ask after one that did not open the pane reads the repository again,
+     * so it waits like a read an edit or command causes. Asks made during the
+     * wait become one ask when it ends.
+     */
+    if (isAutoOpenPending && timers.has('rest')) {
+      isOpenAskKept = true
+      void endOverdueRest(engine)
+
+      return
+    }
+
+    isOpenAskKept = false
+
+    const closesBefore = personCloses
     const preference = await engine.storeGet(Names.STORE_OPEN_KEY)
     const isKeptOpen = preference === true
 
@@ -501,14 +1082,41 @@ export function register(on: On) {
       return
     }
 
+    const landedBefore = landed
+    const { epoch } = pin
+
     hasAutoOpened = true
-    hasAutoOpened = await openPane(engine, 'auto_open')
+
+    const outcome = await openPane(engine, 'auto_open', closesBefore).catch(
+      (): OpenOutcome.OpenOutcome => 'withdrawn',
+    )
+
+    /**
+     * After a /clear or /resume, hasAutoOpened and any retry belong to the new
+     * conversation, which reset hasAutoOpened and may have started an attempt
+     * of its own.
+     */
+    if (pin.epoch !== epoch) {
+      return
+    }
+
+    hasAutoOpened = outcome !== 'withdrawn'
+    isAutoOpenPending = !hasAutoOpened
+
+    /**
+     * An edit or shell command that landed during the attempt may have given
+     * the diff something to list, and a main-loop edit that arrived then
+     * returned early at the isTaken check above, so try again.
+     */
+    if (!hasAutoOpened && landed !== landedBefore) {
+      await openOnFirstEdit(engine)
+    }
   }
 
   async function openOnRestore(engine: Host): Promise<void> {
-    const messages = await engine.messages().catch((): SessionMessage[] => [])
-
-    hasRestoredEdits = Turns.turnDiffsOf(messages).length > 0
+    hasRestoredEdits = Turns.hasEditedTurn(
+      await engine.messages().catch((): SessionMessage[] => []),
+    )
 
     if (hasRestoredEdits) {
       await openOnFirstEdit(engine)
@@ -532,6 +1140,7 @@ export function register(on: On) {
         place: isDocked ? Views.placeAtFile(model, path) : model.place,
       }
 
+      void loadBodies(engine).catch(() => undefined)
       redraw(engine)
     },
     scrollList: delta => {
@@ -574,7 +1183,7 @@ export function register(on: On) {
           .catch(() => undefined)
       }
 
-      void refresh(engine)
+      void refresh(engine, true)
       redraw(engine)
     },
     chooseSource: value => {
@@ -585,30 +1194,101 @@ export function register(on: On) {
         ? { kind: 'turn', index }
         : { kind: 'current' }
 
-      model = { ...model, source, selectedPath: null, dialogView: 'list' }
+      model = {
+        ...model,
+        ...(!isTurn && { source }),
+        selectedPath: null,
+        dialogView: 'list',
+      }
+
       redraw(engine)
+      void showSource(engine, source).catch(() => undefined)
     },
     toggleAsk: path => {
+      if (PaneState.pickedTurnOf(model)) {
+        return
+      }
+
       if (armed?.path === path) {
+        pressed = null
         disarm(engine)
         redraw(engine)
 
         return
       }
 
-      arm(engine, path)
+      if (pressed?.path === path) {
+        pressed = null
+
+        return
+      }
+
+      arming = arm(engine, path).catch(() => undefined)
     },
   })
 
-  function arm(engine: Host, path: string) {
-    armed = Ask.armedAskOf(
-      path,
-      PaneState.pickedTurnOf(model)?.files.find(file => file.path === path)
-        ?.hunks ??
-        model.bodies.get(path)?.hunks ??
-        [],
+  function refuse(engine: Host, path: string, why: 'denied' | 'unsure') {
+    if (armed?.path === path) {
+      disarm(engine)
+    }
+
+    const refused = Names.askRefusedTextOf(Views.sanitizeName(path), why)
+    const kept = armed && Views.sanitizeName(armed.path)
+
+    engine.status(
+      kept ? `${refused}; ${kept} still rides your next prompt` : refused,
     )
 
+    redraw(engine)
+
+    if (why === 'denied') {
+      void showSource(engine).catch(() => undefined)
+    }
+  }
+
+  const refusalOf = (engine: Host, file: Access.NamedFile) =>
+    rootsOf(engine)
+      .then(roots => Access.askRefusalOf(engine, file, roots))
+      .catch(() => 'unsure' as const)
+
+  async function recheckArmed(engine: Host): Promise<void> {
+    const asked = armed
+    const why = asked && (await refusalOf(engine, asked))
+
+    if (asked && why && armed === asked && carrying !== asked) {
+      refuse(engine, asked.path, why)
+    }
+  }
+
+  async function arm(engine: Host, path: string): Promise<void> {
+    const press = { path }
+
+    pressed = press
+
+    const row = model.data?.files.find(file => file.path === path)
+    const named = row && rowNamed(row)
+
+    const asked = Ask.armedAskOf(
+      path,
+      model.bodies.get(path)?.hunks ?? [],
+      model.words.toldOf?.(path),
+    )
+
+    const why = named ? await refusalOf(engine, named) : 'unsure'
+
+    if (press !== pressed) {
+      return
+    }
+
+    pressed = null
+
+    if (why || !named) {
+      refuse(engine, path, why ?? 'unsure')
+
+      return
+    }
+
+    armed = { ...asked, ...named }
     model = { ...model, armedPath: path }
 
     engine.status(
@@ -627,7 +1307,13 @@ export function register(on: On) {
 
   async function bind(engine: Host, cwd: string): Promise<void> {
     sessionStartMs = (await startedAtOf(engine)) ?? (await engine.now())
-    pin.cwd = cwd
+    const copy = await engine.detect({ path: cwd }).catch(() => undefined)
+
+    pin.cwd = copy?.vcs === 'git' ? copy.root : cwd
+
+    if (copy !== undefined) {
+      detectedRoots.set(cwd, copy?.root ?? null)
+    }
 
     try {
       await engine.registerCommand(COMMAND_SPEC)
@@ -649,8 +1335,20 @@ export function register(on: On) {
         every: (ms, fn) => $.clock.every(ms, fn),
         run: (argv, init) => $.process.run(argv, init),
         stat: path => $.fs.stat(path),
+        resolve: path => $.fs.stat(path, { resolve: true }),
+        checkRead: (tool, path) =>
+          $.tool.check({
+            tool,
+            input:
+              tool === 'Read' ? { file_path: path } : { pattern: 'x', path },
+          }),
+        rulesKey: async () =>
+          JSON.stringify((await $.settings.read()).permissions ?? null),
+        cwd: () => $.session.cwd(),
         listDir: path => $.fs.list(path),
         readFile: path => $.fs.read(path),
+        detect: async input => $.vcs.detect(input),
+        diff: async input => $.vcs.diff(input),
         storeGet: key => $.store.get(key),
         storeSet: (key, value) => $.store.set(key, value),
         isCheckpointing: async () =>
@@ -664,14 +1362,12 @@ export function register(on: On) {
         uiLog: text => $.ui.log(text),
         openPane: pane => $.ui.open(pane),
         closePane: pane => $.ui.close(pane),
-        registerCommand: spec => $.command.register(spec),
+        registerCommand: spec => $.command.register({ ...spec, name: 'diff' }),
         sessionId: () => $.session.id(),
         startedAt: () =>
           $.session
             .usage()
-            .then((usage: unknown) =>
-              isRecord(usage) ? usage.startedAt : undefined,
-            ),
+            .then(usage => (isRecord(usage) ? usage.startedAt : undefined)),
         mark: entry => $.telemetry.mark(entry),
         log: entry => $.telemetry.log(entry),
       },
@@ -687,8 +1383,7 @@ export function register(on: On) {
 
   on('ui.render', { component: 'PromptHint' }, ($, e, next) => {
     if (isOnPaneSurface(e)) {
-      const viewport: { columns?: number; isFullscreen?: boolean } | undefined =
-        e.viewport
+      const { viewport } = e
 
       const isFirstMeasure = columns === null && viewport?.columns !== undefined
 
@@ -716,9 +1411,32 @@ export function register(on: On) {
 
     columns = e.viewport?.columns ?? columns
 
+    if (awaited !== null) {
+      const trigger = awaited
+
+      awaited = null
+      await askAgain(host)
+      void showKept(host, trigger).catch(() => undefined)
+    }
+
+    /**
+     * The model lays out two seats; a widget, or a seat this build has not
+     * heard of, gets the dock's.
+     */
+    const placement = e.props.placement === 'inline' ? 'inline' : 'dock'
+
+    /**
+     * A seat that changed since the last drawing lists other rows, whose
+     * bodies are read once.
+     *
+     * The model takes the new seat in this same pass, so the drawing that
+     * read asks for finds the seat unchanged.
+     */
+    const isReseated = placement !== model.placement
+
     model = {
       ...model,
-      placement: e.props.placement,
+      placement,
       place: {
         ...model.place,
         columns: Math.max(
@@ -729,36 +1447,74 @@ export function register(on: On) {
       },
     }
 
+    if (isReseated) {
+      void loadBodies(host).catch(() => undefined)
+    }
+
     return Views.paneView(
       {
         ui: { Box, Text, Button, Select, Code },
         actions: actionsOf(host),
         columns: e.props.bodyColumns,
         rows: e.props.scroll.bodyRows,
+        hasCloseHint:
+          placement === 'dock' &&
+          e.surface === 'terminal' &&
+          !e.props.isFocused &&
+          !e.props.isPromptCovered,
       },
       model,
-      { placement: e.props.placement, terminalColumns: columns },
+      { placement, terminalColumns: columns },
     )
   })
 
-  on('command.run', { command: Names.COMMAND_NAME }, async ($, e, next) => {
+  on('command.run', { command: 'diff' }, async ($, e, next) => {
     if (!host) {
       return next(e)
     }
 
-    const isAnswered = (await pinBackend(host)) || (await pinBackend(host))
+    /**
+     * Runs typed during a turn can overlap. One that starts before the last
+     * has finished would toggle from a state about to change, so it is dropped.
+     */
+    if (isToggling) {
+      return {}
+    }
 
-    if (!backend) {
-      return {
-        text: isAnswered
-          ? Names.NOT_IN_REPOSITORY_TEXT
-          : Names.GIT_UNANSWERED_TEXT,
+    isToggling = true
+
+    try {
+      return await togglePane(host, e.presentation)
+    } finally {
+      isToggling = false
+    }
+  })
+
+  async function togglePane(
+    engine: Host,
+    presentation: Args<'command.run'>['presentation'],
+  ): Promise<ResultOf['command.run']> {
+    if (!isPaneOpen) {
+      if (model.unknownReason !== null) {
+        unpin()
+        model = { ...model, unknownReason: null }
+      }
+
+      const isAnswered =
+        (await pinBackend(engine, true)) || (await pinBackend(engine, true))
+
+      if (!backend) {
+        return {
+          text: isAnswered
+            ? Names.NOT_IN_REPOSITORY_TEXT
+            : Names.GIT_UNANSWERED_TEXT,
+        }
       }
     }
 
-    const { isFullscreen } = e.presentation
+    const { isFullscreen } = presentation
 
-    columns = e.presentation.columns
+    columns = presentation.columns
     model = { ...model, isFullscreen }
 
     const toggle = PaneToggle.paneToggleOf({
@@ -772,25 +1528,37 @@ export function register(on: On) {
 
     const isOpening = toggle === 'open'
 
-    const isDone = isOpening
-      ? await openPane(host, 'manual')
-      : await closePane(host).then(() => true)
+    if (!isOpening) {
+      personCloses += 1
+      hasAutoOpened = true
+    }
 
-    if (!isDone) {
+    const outcome = isOpening
+      ? await openPane(engine, 'manual')
+      : await closePane(engine).then(() => 'placed' as const)
+
+    if (outcome === 'withdrawn') {
       return { text: Names.RESIZE_TERMINAL_TEXT }
+    }
+
+    if (outcome === 'awaited') {
+      return { text: Names.AWAITS_SURFACE_TEXT }
     }
 
     if (!isFullscreen) {
       return isOpening ? {} : { text: Names.DIALOG_DISMISSED_TEXT }
     }
 
-    markTabSwitch(host, isOpening ? 'diff' : 'convo')
-    await host.storeSet(Names.STORE_OPEN_KEY, isOpening).catch(() => undefined)
+    markTabSwitch(engine, isOpening ? 'diff' : 'convo')
+
+    await engine
+      .storeSet(Names.STORE_OPEN_KEY, isOpening)
+      .catch(() => undefined)
 
     return {
       text: isOpening ? Names.PANEL_SHOWN_TEXT : Names.PANEL_HIDDEN_TEXT,
     }
-  })
+  }
 
   on('ui.close', { id: Names.PANE_ID }, async ($, e, next) => {
     const isBack =
@@ -817,15 +1585,18 @@ export function register(on: On) {
 
     if (isClosed) {
       isPaneOpen = false
+      awaited = null
+      stopPoll()
     }
 
-    const isDialog = model.isFullscreen === false
-
-    if (isPersons && host && isDialog) {
-      host.uiLog(Names.DIALOG_DISMISSED_TEXT)
+    if (isPersons) {
+      personCloses += 1
+      hasAutoOpened = true
     }
 
-    if (isPersons && host && !isDialog) {
+    const isDocking = model.isFullscreen !== false
+
+    if (isPersons && host && isDocking) {
       markTabSwitch(host, 'convo')
       await host.storeSet(Names.STORE_OPEN_KEY, false).catch(() => undefined)
     }
@@ -833,7 +1604,7 @@ export function register(on: On) {
     return result
   })
 
-  on('ui.focus', { plugin: Names.PLUGIN_NAME }, ($, e, next) => {
+  on('ui.focus', { plugin: Names.PLUGIN_NAMES }, ($, e, next) => {
     const isListed =
       model.placement === 'inline' && model.dialogView === 'list' && host
 
@@ -848,6 +1619,7 @@ export function register(on: On) {
     }
 
     model = { ...model, selectedPath: focus.selectedPath }
+    void loadBodies(host).catch(() => undefined)
     fitDialog(host)
     host.invalidate()
 
@@ -883,7 +1655,7 @@ export function register(on: On) {
     }
 
     const isResume = e.command === 'resume'
-    const isKeptOpen = isPaneOpen && !isResume
+    const isKeptOpen = isPaneSeen() && !isResume
 
     if (isPaneOpen && isResume) {
       await closePane(host).catch(() => undefined)
@@ -891,11 +1663,17 @@ export function register(on: On) {
 
     unpin()
     hasAutoOpened = false
+    isAutoOpenPending = false
+    isOpenAskKept = false
     hasRestoredEdits = false
     bodyStamp = null
     bodyBase = null
     bodyLoads.clear()
+    pressed = null
     disarm(host)
+    turns = []
+    picks += 1
+    wanted = null
     model = PaneState.afterNewSession(model)
 
     sessionStartMs =
@@ -903,8 +1681,7 @@ export function register(on: On) {
       (isResume ? sessionStartMs : await host.now())
 
     if (isKeptOpen) {
-      await pinBackend(host)
-      void refresh(host)
+      await showKept(host, 'manual')
     }
 
     if (isResume) {
@@ -927,21 +1704,24 @@ export function register(on: On) {
       result.deny === undefined &&
       result.isError !== true
 
-    const hasLanded = isEdit
-      ? hasEdited
-      : result === undefined || result.deny === undefined
+    const hasLanded = isEdit ? hasEdited : Tools.mayHaveWritten(result)
 
     if (hasLanded) {
       landed += 1
     }
 
-    if (hasLanded && isPaneOpen) {
+    if (hasLanded && isPaneSeen()) {
       scheduleRefresh(engine)
     }
 
     const isMainLoopEdit = hasEdited && e.agentId === undefined
 
-    if (isMainLoopEdit) {
+    /**
+     * Only a main-loop edit, or a restored session, makes the first ask. After
+     * an ask that did not open the pane, any edit or shell command that lands
+     * asks again, since it may have given the diff something to list.
+     */
+    if (isMainLoopEdit || (hasLanded && isAutoOpenPending)) {
       void openOnFirstEdit(engine).catch(() => undefined)
     }
   }
@@ -964,7 +1744,25 @@ export function register(on: On) {
     },
   )
 
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined && isPaneSeen()) {
+      backend?.expireHeadKey?.()
+    }
+
+    return next(e)
+  })
+
   on('prompt.submit', async ($, e, next) => {
+    if (hasUntold) {
+      rechecksDue = 2
+    }
+
+    await arming
+
+    if (host && armed && carrying !== armed) {
+      await recheckArmed(host)
+    }
+
     const asked = armed
 
     if (!host || !asked || carrying === asked) {

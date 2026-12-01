@@ -1,9 +1,10 @@
-import type Backend from '../backend'
+import type { Backend } from '../backend/types/backend/backend'
+import type { BackendHost } from '../backend/types/backend-host/backend-host'
 import Limits from '../limits'
 import Argv from './argv'
 import { FAILED_RUN } from './failed-run'
 import { fetchDiff } from './fetch-diff'
-import { fetchFileHunks } from './fetch-file-hunks'
+import { fetchHunks } from './fetch-hunks'
 import { GIT_BASE_MODES } from './git-base-modes'
 import { GIT_WORDS } from './git-words'
 import Probes from './probes'
@@ -21,8 +22,8 @@ import type Types from './types'
  * @returns the backend, or null outside a git working tree
  */
 export async function gitBackendOf(
-  host: Backend.BackendHost,
-): Promise<Backend.Backend | null> {
+  host: BackendHost,
+): Promise<Backend | null> {
   const runOf =
     (pinned: Types.Repository | null): Types.GitRun =>
     async argv => {
@@ -49,14 +50,16 @@ export async function gitBackendOf(
   const run = runOf(repository)
 
   let baseline: Promise<ReadonlySet<string> | null> | null = null
+  const cutBases = new Set<string>()
 
   const depsOf = (dirty: ReadonlySet<string> | null): Types.GitDeps => ({
     run,
     repository,
     mtimeOf: host.mtimeOf,
-    entryKindsOf: host.entryKindsOf,
+    entriesOf: host.entriesOf,
     sessionStartMs: host.sessionStartMsOf(),
     baseline: dirty,
+    cutBases,
     onBranchBase: host.onBranchBase,
   })
 
@@ -69,7 +72,7 @@ export async function gitBackendOf(
 
       return fetchDiff(depsOf(await baseline), mode)
     },
-    fetchFileHunks: (data, file) => fetchFileHunks(run, data, file),
+    fetchHunks: (data, files) => fetchHunks(run, data, files),
     headKeyOf: () =>
       Probes.headKeyOf(
         { ...depsOf(null), readFile: host.readFile },
