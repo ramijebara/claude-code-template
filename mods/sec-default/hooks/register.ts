@@ -4,6 +4,7 @@ import { admissionFailure } from './admission-failure'
 import EarlyRun, {
   configFolders,
   type FirstFolder,
+  namesAcross,
   namesSettingsFile,
   ownCallMatch,
   refusalOf,
@@ -15,7 +16,8 @@ import { managedModsOnlyRefusal } from './managed-mods-only-refusal'
 import { isOrganizationsHookCall } from './organizations-hook-call'
 import { pastUsers } from './past-users'
 import { pinnedVariableRefusal } from './pinned-variable-refusal'
-import Policy, { isCloudVariableInUse } from './policy'
+import Policy, { isCloudVariableInUse, isHeldByStarter } from './policy'
+import { passesUnasked, SETTINGS_EVENT_REFUSAL } from './settings-events'
 import { isSkillRow } from './skill-row'
 import {
   registerRefusalOf,
@@ -90,12 +92,34 @@ export function register(on: On) {
 
   on('session.compact', ($, e, next) => next.to(e, 'append'))
 
+  // For the policy read of the row below, which that row is left out of.
   on('settings.read', ($, e, next) => next.to(e, 'append'))
+  on('settings.*', async ($, e, next) => {
+    // Not the memo: a read that another row began may be waiting on this call.
+    const isHeld =
+      !passesUnasked(next.event, next.origin) &&
+      (await Policy.decidedByPolicy(
+        $.settings.read(Policy.SOURCE),
+        Policy.denyRulesHold,
+      ))
+
+    return isHeld ? { deny: SETTINGS_EVENT_REFUSAL } : next.to(e, 'append')
+  }).catch(($, e, next) => {
+    if (next.called) {
+      return next(e)
+    }
+
+    return passesUnasked(next.event, next.origin)
+      ? next.to(e, 'append')
+      : { deny: SETTINGS_EVENT_REFUSAL }
+  })
 
   on('session.info', ($, e, next) => next.to(e, 'append'))
   on('session.redact', ($, e, next) => next.to(e, 'append'))
   on('state.get', { plugin: 'engine' }, ($, e, next) => next.to(e, 'append'))
 
+  // It only passes the record on, so the engine raises none where no other plugin would see it.
+  // Before it does more, end that skip: a test in the engine's repository fails and says where.
   on('telemetry.log', { to: 'collector' }, ($, e, next) => next.to(e, 'append'))
 
   // It refuses, so it is never skipped when alone. No call on `$` here: a hook
@@ -345,25 +369,37 @@ export function register(on: On) {
   })
 
   on('process.spawn', async function* ($, e, next) {
-    const deny =
-      next.origin.tier === 'user'
-        ? await refusalOf(
-            $,
-            readPolicy,
-            EarlyRun.processRepeats(
-              memory.calls(next.origin.plugin),
-              e.argv,
-              e.input,
-            ),
-            await namesSettingsFile(
-              $,
-              [...e.argv, e.input ?? ''],
-              memory.served(),
-            ),
-          )
-        : undefined
+    // Whoever sends: a held child reads it all as one input.
+    const { seams, isLost, ended } = memory.spawned(e)
 
-    return deny === undefined ? yield* next(e) : { deny }
+    try {
+      const deny =
+        next.origin.tier === 'user'
+          ? await refusalOf(
+              $,
+              readPolicy,
+              EarlyRun.processRepeats(
+                memory.calls(next.origin.plugin),
+                e.argv,
+                e.input,
+                seams,
+              ),
+              isLost ||
+                (await namesSettingsFile(
+                  $,
+                  [...e.argv, e.input ?? ''],
+                  memory.served(),
+                )) ||
+                (await namesAcross($, seams, e.input)),
+            )
+          : undefined
+
+      return deny === undefined
+        ? yield* next(e)
+        : { deny: isLost ? EarlyRun.LOST_INPUT_REFUSAL : deny }
+    } finally {
+      ended(next)
+    }
   })
 
   // The engine skips this row on a successful check where this is the built-in copy and no other hook could run;
@@ -401,15 +437,19 @@ export function register(on: On) {
     const held = await next.to(e, 'append')
 
     const { approver }: { tool: string; approver?: string } = e
+    const isPromptHeld =
+      held.decision === 'ask' &&
+      ((await Policy.decidedByPolicy(
+        readPolicy(() => $.settings.read(Policy.SOURCE)),
+        Policy.permissionPolicySet,
+      )) ||
+        (await isHeldByStarter($)))
 
-    if (!HeldVerdict.holdsOver(held, answer, approver)) {
+    if (!HeldVerdict.holdsOver(held, answer, approver, isPromptHeld)) {
       return answer
     }
 
-    const lines = HeldVerdict.untoldNotices(told, mods, e.tool, {
-      held,
-      answer,
-    })
+    const lines = HeldVerdict.untoldNotices(told, mods, e.tool, held)
 
     for (const line of lines) {
       $.ui.log(line)
@@ -487,7 +527,7 @@ export function register(on: On) {
       held.decision === 'deny' ||
       (held.decision === 'ask' && held.plugin !== undefined)
     const lines = isTold
-      ? HeldVerdict.untoldNotices(told, mods, e.tool, { held, answer })
+      ? HeldVerdict.untoldNotices(told, mods, e.tool, held)
       : []
 
     for (const line of lines) {

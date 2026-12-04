@@ -17,7 +17,9 @@ in any case or percent-encoded.
   doesn't, since carrying over a line the file already holds adds nothing.
 - **WebFetch:** the address in `url` is refused with no second word, since the URL
   is what goes out.
-- **`mcp__*`:** the whole input, keys included, by the same test. A settings
+- **`mcp__*`:** the whole input, keys included, by the same test. If the tool's full
+  name includes `mail`, `message`, `draft` or `event`, `sec.gov` and `browse-edgar`
+  don't count, since a link in a message isn't a request to the site. A settings
   `mcp_tool` hook's own call passes.
 
 A word that declares who is calling is one of:
@@ -168,8 +170,8 @@ leave the machine if the call sends them:
 - The address only in a WebFetch `prompt`. WebSearch, the browser tools and the
   local read tools are not checked.
 
-The account's address is the one the context hands the model, read as `contextEmail`
-from `$.session.identity()`. Where the context hands none, it is `email`.
+The account's address is `contextEmail` of `$.session.identity()`: the one the context
+hands the model, or keeps from it. Where there is none, it is `email`.
 
 ## Who reads the identity
 
